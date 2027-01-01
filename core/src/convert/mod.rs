@@ -15,11 +15,48 @@ pub use geo::*;
 choices!(Data, Json = "json", Yaml = "yaml", Toml = "toml");
 pub fn data(r: impl Read, from: Data, to: Data, sort: bool) -> Result<String> {
     let b = bounded(r, 4 << 20)?;
-    let s = std::str::from_utf8(&b).map_err(invalid)?;
+    // Windows' default stack is smaller than debug-mode recursive deserializers need.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || convert_document(std::str::from_utf8(&b).map_err(invalid)?, from, to, sort))?
+        .join()
+        .map_err(|_| invalid("document parser failed"))?
+}
+fn normalize(v: &mut toml::Value) -> Result<()> {
+    match v {
+        toml::Value::Float(x) if !x.is_finite() => return Err(invalid("nonfinite TOML float")),
+        toml::Value::Datetime(t) => *v = toml::Value::String(t.to_string()),
+        toml::Value::Array(a) => {
+            for x in a {
+                normalize(x)?
+            }
+        }
+        toml::Value::Table(t) => {
+            for (_, x) in t {
+                normalize(x)?
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+fn convert_document(s: &str, from: Data, to: Data, sort: bool) -> Result<String> {
     let mut v: serde_json::Value = match from {
         Data::Json => serde_json::from_str(s)?,
-        Data::Yaml => serde_saphyr::from_str(s).map_err(invalid)?,
-        Data::Toml => toml::from_str(s).map_err(invalid)?,
+        Data::Yaml => {
+            let mut options = serde_saphyr::Options::default();
+            let mut budget = serde_saphyr::Budget::default();
+            budget.max_depth = 48;
+            budget.max_nodes = 200_000;
+            budget.max_total_scalar_bytes = 8 << 20;
+            options.budget = Some(budget);
+            serde_saphyr::from_str_with_options(s, options).map_err(invalid)?
+        }
+        Data::Toml => {
+            let mut doc: toml::Value = toml::from_str(s).map_err(invalid)?;
+            normalize(&mut doc)?;
+            serde_json::to_value(doc)?
+        }
     };
     if sort {
         v.sort_all_objects()
